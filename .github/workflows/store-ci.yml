@@ -1,0 +1,104 @@
+name: Gizlet CI and Store Release
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  package:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          repository: gizlet/skill
+          ref: 4a040fc1b56f9a246e7ad0d2209de82adb09a60f
+          path: gizlet-skill
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13'
+      - run: python gizlet-skill/skills/gizlet-dev/scripts/check-project.py .
+      - run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            build-essential curl debian-archive-keyring mmdebstrap squashfs-tools
+      - run: ./scripts/dev.sh test
+      - run: ./scripts/dev.sh package
+        env:
+          GIZLET_BUNDLE_SOURCES: ${{ github.event_name == 'push' || github.ref_type == 'tag' }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: gizlet-packages
+          path: dist/*.gzl
+          if-no-files-found: error
+          overwrite: true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: github.event_name == 'push' || github.ref_type == 'tag'
+        with:
+          name: gizlet-sources
+          path: dist/sources/
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+
+  sources:
+    needs: package
+    if: >-
+      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref_type == 'tag')) ||
+      (github.event_name == 'workflow_dispatch' && github.ref_type == 'tag')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: gizlet-sources
+          path: dist/sources
+      - name: Prepare source assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("gizlet.toml", "rb"))["version"])')
+          tag="v$version"
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "$tag" ]]; then
+            echo "Expected $tag, got $GITHUB_REF_NAME"
+            exit 1
+          fi
+          endpoint="repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2F$tag"
+          if tagged=$(gh api "$endpoint" --jq .sha 2>/dev/null); then
+            if [[ "$tagged" != "$GITHUB_SHA" && "$GITHUB_REF_TYPE" != tag ]]; then
+              exit 0
+            fi
+            [[ "$tagged" == "$GITHUB_SHA" ]]
+          else
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f "ref=refs/tags/$tag" -f "sha=$GITHUB_SHA" --silent
+          fi
+          if ! gh release view "$tag" >/dev/null 2>&1; then
+            gh release create "$tag" --verify-tag --draft --title "Tuxemon $version" \
+              --notes "Tuxemon v0.5 packaged for Gizlet OS on R36S. The attached source archives cover the upstream game, Debian runtime, and Python dependencies."
+          fi
+          gh release upload "$tag" dist/sources/* --clobber
+
+  release:
+    needs: sources
+    permissions:
+      contents: write
+      id-token: write
+    uses: gizlet/.github/.github/workflows/store-release.yml@latest
